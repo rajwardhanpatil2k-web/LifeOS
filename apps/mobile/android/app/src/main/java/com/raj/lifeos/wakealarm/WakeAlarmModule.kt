@@ -21,7 +21,17 @@ class WakeAlarmModule(reactContext: ReactApplicationContext) : ReactContextBaseJ
   @ReactMethod
   fun scheduleDailyAlarm(hour: Double, minute: Double, promise: Promise) {
     try {
-      val next = AlarmScheduler.schedule(reactApplicationContext, hour.toInt(), minute.toInt())
+      val next = AlarmScheduler.schedule(reactApplicationContext, hour.toInt(), minute.toInt(), true)
+      promise.resolve(next.toDouble())
+    } catch (e: Exception) {
+      promise.reject("SCHEDULE_FAILED", e)
+    }
+  }
+
+  @ReactMethod
+  fun scheduleSheetAlarm(hour: Double, minute: Double, everyDay: Boolean, promise: Promise) {
+    try {
+      val next = AlarmScheduler.schedule(reactApplicationContext, hour.toInt(), minute.toInt(), everyDay)
       promise.resolve(next.toDouble())
     } catch (e: Exception) {
       promise.reject("SCHEDULE_FAILED", e)

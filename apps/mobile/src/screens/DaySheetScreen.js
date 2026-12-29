@@ -11,72 +11,65 @@ import {
   View,
 } from "react-native";
 import { useDispatch, useSelector } from "react-redux";
-import { DAY_SHORT, formatSheetTitle, lifeDate, weekdayIndex, weekKeys } from "../daySheet";
-import {
-  addTask,
-  deleteTask,
-  editTask,
-  hydrateDaySheet,
-  persistDaySheet,
-  rollLifeDate,
-  selectDate,
-  toggleTask,
-} from "../daySheetSlice";
-import { DARK_COLORS } from "../theme";
-import { isWakeAlarmAvailable, isWakeAlarmRinging, scheduleDailyWakeAlarm, wasWakeAlarmJustDismissed } from "../wakeAlarm";
-import { requestNotificationAccess } from "../ensureWakePermissions";
+import { DAY_NAMES, DAY_SHORT, WEEKDAYS, formatClock } from "../daySheet";
+import { addTask, deleteTask, editTask, saveDaySheetNow, selectDay, toggleTask } from "../daySheetSlice";
+import { getColors } from "../theme";
 
-export default function DaySheetScreen({ navigation }) {
+const EMPTY_TASKS = [];
+
+export default function DaySheetScreen() {
   const dispatch = useDispatch();
-  const colors = DARK_COLORS;
-  const styles = useMemo(() => createStyles(colors), [colors]);
   const status = useSelector((state) => state.daySheet.status);
-  const selectedDate = useSelector((state) => state.daySheet.selectedDate);
-  const currentLifeDate = useSelector((state) => state.daySheet.lifeDate);
-  const tasks = useSelector((state) => state.daySheet.byDate[selectedDate] || []);
-  const byDate = useSelector((state) => state.daySheet.byDate);
+  const themeMode = useSelector((state) => state.daySheet.themeMode);
+  const selectedDay = useSelector((state) => state.daySheet.selectedDay);
+  const lifeDay = useSelector((state) => state.daySheet.lifeDay);
+  const dayChangeTime = useSelector((state) => state.daySheet.dayChangeTime);
+  const alarmTime = useSelector((state) => state.daySheet.alarmTime);
+  const tasks = useSelector((state) => {
+    const day = state.daySheet?.selectedDay;
+    const rows = state.daySheet?.byDay?.[day];
+    return Array.isArray(rows) ? rows : EMPTY_TASKS;
+  });
+  const colors = getColors(themeMode);
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const [draft, setDraft] = useState("");
   const [editingId, setEditingId] = useState(null);
   const [editingText, setEditingText] = useState("");
-  const days = useMemo(() => weekKeys(currentLifeDate), [currentLifeDate]);
-
-  useEffect(() => {
-    dispatch(hydrateDaySheet());
-  }, [dispatch]);
-
-  useEffect(() => {
-    if (status !== "ready") return undefined;
-    requestNotificationAccess().catch(() => {});
-    if (isWakeAlarmAvailable()) scheduleDailyWakeAlarm("01:00").catch(() => {});
-    const timer = setInterval(() => {
-      dispatch(rollLifeDate());
-      if (wasWakeAlarmJustDismissed() || !navigation.isFocused()) return;
-      isWakeAlarmRinging()
-        .then((ringing) => {
-          if (ringing) navigation.navigate("DayAlarm");
-        })
-        .catch(() => {});
-    }, 15000);
-    return () => clearInterval(timer);
-  }, [dispatch, navigation, status]);
-
-  useEffect(() => {
-    if (status !== "ready") return;
-    dispatch(persistDaySheet(byDate));
-  }, [byDate, dispatch, status]);
+  const [saveLabel, setSaveLabel] = useState("Save");
 
   function saveNew() {
     const title = draft.trim();
     if (!title) return;
-    dispatch(addTask({ date: selectedDate, title }));
+    dispatch(addTask({ day: selectedDay, title }));
     setDraft("");
   }
 
   function saveEdit(id) {
     const title = editingText.trim();
-    if (title) dispatch(editTask({ date: selectedDate, id, title }));
+    if (title) dispatch(editTask({ day: selectedDay, id, title }));
     setEditingId(null);
     setEditingText("");
+  }
+
+  useEffect(() => {
+    setSaveLabel("Save");
+  }, [selectedDay, tasks]);
+
+  async function saveAll() {
+    const title = draft.trim();
+    if (title) {
+      dispatch(addTask({ day: selectedDay, title }));
+      setDraft("");
+    }
+    if (editingId) {
+      const edited = editingText.trim();
+      if (edited) dispatch(editTask({ day: selectedDay, id: editingId, title: edited }));
+      setEditingId(null);
+      setEditingText("");
+    }
+    setSaveLabel("Saving…");
+    const result = await dispatch(saveDaySheetNow());
+    setSaveLabel(saveDaySheetNow.fulfilled.match(result) ? "Saved" : "Not saved");
   }
 
   if (status !== "ready") {
@@ -91,34 +84,35 @@ export default function DaySheetScreen({ navigation }) {
     <KeyboardAvoidingView style={styles.page} behavior={Platform.OS === "ios" ? "padding" : undefined}>
       <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
         <Text style={styles.kicker}>Day sheet</Text>
-        <Text style={styles.title}>{formatSheetTitle(selectedDate)}</Text>
+        <Text style={styles.title}>{DAY_NAMES[selectedDay]}</Text>
         <Text style={styles.hint}>
-          Empty until you add a task. At 1:00 AM the sheet moves to the new day and the alarm rings.
+          Tasks stay on the weekday, not the date. The sheet changes at {formatClock(dayChangeTime)}. The alarm rings at {formatClock(alarmTime)}.
         </Text>
         <View style={styles.week}>
-          {days.map((key) => {
-            const active = key === selectedDate;
-            const today = key === lifeDate();
+          {WEEKDAYS.map((day) => {
+            const active = day === selectedDay;
+            const today = day === lifeDay;
             return (
-              <Pressable
-                key={key}
-                style={[styles.day, active && styles.dayOn]}
-                onPress={() => dispatch(selectDate(key))}
-              >
-                <Text style={[styles.dayLabel, active && styles.dayLabelOn]}>{DAY_SHORT[weekdayIndex(key)]}</Text>
-                <Text style={[styles.dayNum, today && !active && { color: colors.gold }]}>{Number(key.slice(-2))}</Text>
+              <Pressable key={day} style={[styles.day, active && styles.dayOn]} onPress={() => dispatch(selectDay(day))}>
+                <Text style={[styles.dayLabel, active && styles.dayLabelOn]}>{DAY_SHORT[day]}</Text>
+                {today ? <View style={[styles.todayDot, active && styles.todayDotOn]} /> : <View style={styles.todayDotSpacer} />}
               </Pressable>
             );
           })}
         </View>
 
-        {tasks.length === 0 ? <Text style={styles.empty}>Nothing on this day yet.</Text> : null}
+        <Pressable style={styles.save} onPress={saveAll}>
+          <Text style={styles.saveText}>{saveLabel}</Text>
+        </Pressable>
+        {saveLabel === "Saved" ? <Text style={styles.savedNote}>Saved on this phone.</Text> : null}
+
+        {tasks.length === 0 ? <Text style={styles.empty}>Nothing on {DAY_NAMES[selectedDay]} yet.</Text> : null}
         {tasks.map((task) => (
           <View key={task.id} style={styles.card}>
             <Pressable
               accessibilityRole="checkbox"
               accessibilityState={{ checked: task.done }}
-              onPress={() => dispatch(toggleTask({ date: selectedDate, id: task.id }))}
+              onPress={() => dispatch(toggleTask({ day: selectedDay, id: task.id }))}
               style={[styles.box, task.done && styles.boxOn]}
             >
               {task.done ? <Text style={styles.tick}>✓</Text> : null}
@@ -143,7 +137,7 @@ export default function DaySheetScreen({ navigation }) {
                 <Text style={[styles.task, task.done && styles.taskDone]}>{task.title}</Text>
               </Pressable>
             )}
-            <Pressable onPress={() => dispatch(deleteTask({ date: selectedDate, id: task.id }))} hitSlop={8}>
+            <Pressable onPress={() => dispatch(deleteTask({ day: selectedDay, id: task.id }))} hitSlop={8}>
               <Text style={styles.delete}>Delete</Text>
             </Pressable>
           </View>
@@ -179,16 +173,18 @@ function createStyles(colors) {
     day: {
       flex: 1,
       alignItems: "center",
-      paddingVertical: 8,
+      paddingVertical: 10,
       borderRadius: 12,
       backgroundColor: colors.card,
       borderWidth: 1,
       borderColor: colors.line,
     },
     dayOn: { backgroundColor: colors.gold, borderColor: colors.gold },
-    dayLabel: { color: colors.muted, fontSize: 11, fontWeight: "700" },
+    dayLabel: { color: colors.muted, fontSize: 12, fontWeight: "700" },
     dayLabelOn: { color: "#1a1408" },
-    dayNum: { color: colors.text, fontSize: 14, fontWeight: "700", marginTop: 2 },
+    todayDot: { width: 5, height: 5, borderRadius: 3, backgroundColor: colors.gold, marginTop: 6 },
+    todayDotOn: { backgroundColor: "#1a1408" },
+    todayDotSpacer: { width: 5, height: 5, marginTop: 6 },
     empty: { color: colors.muted, fontSize: 15, marginTop: 22 },
     card: {
       marginTop: 12,
@@ -251,5 +247,15 @@ function createStyles(colors) {
       justifyContent: "center",
     },
     addText: { color: "#1a1408", fontWeight: "700", fontSize: 16 },
+    save: {
+      marginTop: 18,
+      backgroundColor: colors.gold,
+      borderRadius: 14,
+      minHeight: 48,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    saveText: { color: "#1a1408", fontSize: 16, fontWeight: "700" },
+    savedNote: { color: colors.success, fontSize: 14, marginTop: 8 },
   });
 }
