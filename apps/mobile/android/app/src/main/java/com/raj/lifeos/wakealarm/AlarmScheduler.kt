@@ -19,6 +19,7 @@ object AlarmScheduler {
   private const val KEY_HOUR = "hour"
   private const val KEY_MINUTE = "minute"
   private const val KEY_ENABLED = "enabled"
+  private const val KEY_EVERY_DAY = "every_day"
   private const val KEY_NEXT_AT = "next_at"
   private const val REQUEST_CODE = 4201
   private const val IST = "Asia/Kolkata"
@@ -31,14 +32,25 @@ object AlarmScheduler {
 
   private fun istCalendar(): Calendar = Calendar.getInstance(TimeZone.getTimeZone(IST))
 
-  private fun persist(context: Context, hour: Int, minute: Int, enabled: Boolean, nextAt: Long = -1L) {
+  private fun persist(
+    context: Context,
+    hour: Int,
+    minute: Int,
+    enabled: Boolean,
+    nextAt: Long = -1L,
+    everyDay: Boolean = true
+  ) {
     context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
       .putInt(KEY_HOUR, hour)
       .putInt(KEY_MINUTE, minute)
       .putBoolean(KEY_ENABLED, enabled)
+      .putBoolean(KEY_EVERY_DAY, everyDay)
       .putLong(KEY_NEXT_AT, nextAt)
       .apply()
   }
+
+  private fun readEveryDay(context: Context): Boolean =
+    context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_EVERY_DAY, true)
 
   private fun readNextAt(context: Context): Long =
     context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong(KEY_NEXT_AT, -1L)
@@ -68,19 +80,20 @@ object AlarmScheduler {
     return trigger.timeInMillis
   }
 
-  fun schedule(context: Context, hour: Int, minute: Int): Long {
+  fun schedule(context: Context, hour: Int, minute: Int, everyDay: Boolean = true): Long {
     val now = System.currentTimeMillis()
     val (curHour, curMinute, enabled) = readPersisted(context)
     val existingNext = readNextAt(context)
+    val sameRepeat = readEveryDay(context) == everyDay
     // JS remounts, Today refresh, and fetchSettings all call schedule again.
     // Recomputing "next occurrence" after the minute has passed used to
     // silently push tonight's alarm to tomorrow. Keep the armed fire time.
-    if (enabled && curHour == hour && curMinute == minute && existingNext >= now + 2_000L) {
+    if (enabled && sameRepeat && curHour == hour && curMinute == minute && existingNext >= now + 2_000L) {
       armSystemAlarm(context, existingNext)
       return existingNext
     }
     val next = nextTriggerMillis(hour, minute, allowSoonIfJustPassed = true)
-    persist(context, hour, minute, true, next)
+    persist(context, hour, minute, true, next, everyDay)
     armSystemAlarm(context, next)
     return next
   }
@@ -97,11 +110,14 @@ object AlarmScheduler {
   // three seconds later in a loop.
   fun rescheduleFromReceiver(context: Context) {
     val (hour, minute, enabled) = readPersisted(context)
-    if (enabled && hour in 0..23 && minute in 0..59) {
-      val next = nextTriggerMillis(hour, minute, allowSoonIfJustPassed = false)
-      persist(context, hour, minute, true, next)
-      armSystemAlarm(context, next)
+    if (!enabled || hour !in 0..23 || minute !in 0..59) return
+    if (!readEveryDay(context)) {
+      persist(context, hour, minute, false, -1L, false)
+      return
     }
+    val next = nextTriggerMillis(hour, minute, allowSoonIfJustPassed = false)
+    persist(context, hour, minute, true, next, true)
+    armSystemAlarm(context, next)
   }
 
   // Reboot and clock changes wipe AlarmManager. A fire time that is still
@@ -111,14 +127,23 @@ object AlarmScheduler {
   fun restoreAfterBoot(context: Context) {
     val (hour, minute, enabled) = readPersisted(context)
     if (!enabled || hour !in 0..23 || minute !in 0..59) return
+    val everyDay = readEveryDay(context)
     val now = System.currentTimeMillis()
     val existing = readNextAt(context)
+    if (!everyDay) {
+      if (existing >= now + 2_000L) {
+        armSystemAlarm(context, existing)
+        return
+      }
+      persist(context, hour, minute, false, -1L, false)
+      return
+    }
     val next = when {
       existing >= now + 2_000L -> existing
       existing > 0L && now - existing <= MISSED_FIRE_WINDOW_MS -> now + 3_000L
       else -> nextTriggerMillis(hour, minute, allowSoonIfJustPassed = false)
     }
-    persist(context, hour, minute, true, next)
+    persist(context, hour, minute, true, next, true)
     armSystemAlarm(context, next)
   }
 

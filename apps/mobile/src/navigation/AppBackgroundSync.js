@@ -1,13 +1,28 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { AppState } from "react-native";
 import * as Notifications from "expo-notifications";
 import { useDispatch, useSelector } from "react-redux";
-import { fetchSettings, fetchToday } from "../store";
+import { expireAiMute, fetchSettings, fetchToday } from "../store";
+import { hydrateAppLimits } from "../appLimitSlice";
 import { loadApiUrl } from "../apiConfig";
-import { isWakeAlarmAvailable, isWakeAlarmRinging, scheduleDailyWakeAlarm, cancelWakeAlarm, nextWakeMillis, wasWakeAlarmJustDismissed } from "../wakeAlarm";
+import { isWakeAlarmAvailable, isWakeAlarmRinging, scheduleDailyWakeAlarm, wasWakeAlarmJustDismissed } from "../wakeAlarm";
+import { shouldCancelWakeAlarm } from "../alarmAccess";
 import { isVoiceAgentAvailable, cancelVoiceCues, speakNow } from "../voiceAgent";
-import { isTaskAlertsAvailable, getActiveTaskCall, isTaskCallRinging, stopTaskAlert, setTaskAlertsPausedUntil } from "../taskAlerts";
+import {
+  isTaskAlertsAvailable,
+  getActiveTaskCall,
+  isTaskCallRinging,
+  stopTaskAlert,
+  setTaskAlertsPausedUntil,
+  subscribeTaskCallAutoSkip,
+  subscribeTaskCallDismiss,
+  peekPendingTaskCallAutoSkips,
+  ackTaskCallAutoSkip,
+} from "../taskAlerts";
+import { remindLaterItem, skipItem, snoozeItem } from "../store";
+import { END_FOLLOWUP_MIN, START_SNOOZE_MIN } from "../taskCallConfig";
 import { ensureRemindersReady, syncDayReminders } from "../reminderSync";
+import { itemsToArm } from "../horizonItems";
 import { createNavigationContainerRef } from "@react-navigation/native";
 
 export const navigationRef = createNavigationContainerRef();
@@ -73,9 +88,37 @@ export default function AppBackgroundSync() {
   const voiceAlerts = useSelector((s) => s.settings.voiceAlerts);
   const userName = useSelector((s) => s.settings.name);
   const todayItems = useSelector((s) => s.today.data?.items);
+  const todayDate = useSelector((s) => s.today.data?.date);
+  const horizon = useSelector((s) => s.today.horizon);
+  const alarmItems = useMemo(
+    () => itemsToArm(horizon, todayItems, todayDate),
+    [horizon, todayItems, todayDate]
+  );
   const focusBlock = useSelector((s) => s.today.data?.focusBlock);
-  const pausedUntil = focusBlock?.active && focusBlock?.until ? Date.parse(focusBlock.until) : 0;
+  const focusPausedUntil = focusBlock?.active && focusBlock?.until ? Date.parse(focusBlock.until) : 0;
+  const aiMuteUntil = useSelector((s) => s.aiMute.until);
+  // Task calls honour whichever is later: the server focus block ("mute for an
+  // hour") or the short local mute while the AI sheet is open.
+  const pausedUntil = Math.max(
+    Number.isFinite(focusPausedUntil) ? focusPausedUntil : 0,
+    Number(aiMuteUntil) || 0
+  );
   const appState = useRef(AppState.currentState);
+  const itemsRef = useRef(todayItems);
+  itemsRef.current = todayItems;
+
+  // When the local AI mute lapses, clear it so the effect below replans and
+  // anything that came due while the user was chatting rings one at a time.
+  useEffect(() => {
+    if (!aiMuteUntil) return undefined;
+    const wait = Math.max(0, aiMuteUntil - Date.now()) + 50;
+    const timer = setTimeout(() => dispatch(expireAiMute()), wait);
+    return () => clearTimeout(timer);
+  }, [aiMuteUntil, dispatch]);
+
+  useEffect(() => {
+    dispatch(hydrateAppLimits());
+  }, [dispatch]);
 
   useEffect(() => {
     let cancelled = false;
@@ -91,6 +134,51 @@ export default function AppBackgroundSync() {
   }, [dispatch]);
 
   useEffect(() => {
+    let closed = false;
+    const inflight = new Set();
+    const runAutoSkip = async (event) => {
+      const itemId = String(event?.itemId || "");
+      if (!itemId || inflight.has(itemId)) return;
+      inflight.add(itemId);
+      const reason = event?.reason || "unanswered";
+      try {
+        await dispatch(skipItem({ itemId, reason })).unwrap();
+        await ackTaskCallAutoSkip(itemId);
+      } catch (_e) {
+        inflight.delete(itemId);
+      }
+    };
+    peekPendingTaskCallAutoSkips()
+      .then((rows) => {
+        if (closed) return;
+        for (const row of rows || []) runAutoSkip(row);
+      })
+      .catch(() => {});
+    const unsubscribe = subscribeTaskCallAutoSkip((event) => {
+      if (!closed) runAutoSkip(event);
+    });
+    return () => {
+      closed = true;
+      unsubscribe();
+    };
+  }, [dispatch]);
+
+  useEffect(() => {
+    return subscribeTaskCallDismiss((event) => {
+      if (event?.reason !== "reject" || !event.itemId) return;
+      const phase = event.phase === "end" ? "end" : "start";
+      const fallback = phase === "end" ? END_FOLLOWUP_MIN : START_SNOOZE_MIN;
+      const minutes = Number(event.minutes) > 0 ? Number(event.minutes) : fallback;
+      const item = (itemsRef.current || []).find((row) => String(row._id) === String(event.itemId));
+      if (phase === "end" && item?.startedAt) {
+        dispatch(remindLaterItem({ itemId: String(event.itemId), minutes }));
+      } else {
+        dispatch(snoozeItem({ itemId: String(event.itemId), minutes }));
+      }
+    });
+  }, [dispatch]);
+
+  useEffect(() => {
     if (!settingsHydrated || !Array.isArray(todayItems)) return undefined;
     const until = Number.isFinite(pausedUntil) && pausedUntil > Date.now() ? pausedUntil : 0;
     const timer = setTimeout(async () => {
@@ -102,13 +190,13 @@ export default function AppBackgroundSync() {
           if (until) stopTaskAlert().catch(() => {});
           await setTaskAlertsPausedUntil(until).catch(() => {});
         }
-        await syncDayReminders(todayItems, { voiceAlerts, name: userName, pausedUntil: until }).catch(() => {});
+        await syncDayReminders(alarmItems, { voiceAlerts, name: userName, pausedUntil: until }).catch(() => {});
       } catch (_e) {
-        syncDayReminders(todayItems, { voiceAlerts, name: userName, pausedUntil: until }).catch(() => {});
+        syncDayReminders(alarmItems, { voiceAlerts, name: userName, pausedUntil: until }).catch(() => {});
       }
     }, 500);
     return () => clearTimeout(timer);
-  }, [settingsHydrated, todayItems, voiceAlerts, userName, pausedUntil]);
+  }, [settingsHydrated, todayItems, alarmItems, voiceAlerts, userName, pausedUntil]);
 
   useEffect(() => {
     const subscription = AppState.addEventListener("change", (next) => {
@@ -142,14 +230,11 @@ export default function AppBackgroundSync() {
 
   useEffect(() => {
     if (!settingsHydrated || !isWakeAlarmAvailable() || !wakeTarget) return;
-    const until = Number.isFinite(pausedUntil) && pausedUntil > Date.now() ? pausedUntil : 0;
-    const nextWake = nextWakeMillis(wakeTarget);
-    if (until && nextWake > 0 && nextWake < until) {
-      cancelWakeAlarm().catch(() => {});
-      return;
-    }
+    // Task calls honor the focus pause. The wake alarm does not: a long mute
+    // that runs through 06:00 must not skip the morning alarm.
+    if (shouldCancelWakeAlarm({ focusUntil: focusPausedUntil, nextWake: wakeTarget })) return;
     scheduleDailyWakeAlarm(wakeTarget).catch(() => {});
-  }, [settingsHydrated, wakeTarget, pausedUntil]);
+  }, [settingsHydrated, wakeTarget, focusPausedUntil]);
 
   useEffect(() => {
     if (!settingsHydrated) return;

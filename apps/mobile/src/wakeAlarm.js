@@ -40,6 +40,16 @@ export async function scheduleDailyWakeAlarm(scheduledAtHHMM) {
   return WakeAlarmModule.scheduleDailyAlarm(parsed.hour, parsed.minute);
 }
 
+export async function scheduleSheetAlarm(scheduledAtHHMM, everyDay) {
+  if (!available) return false;
+  const parsed = parseHHMM(scheduledAtHHMM);
+  if (!parsed) return false;
+  if (WakeAlarmModule.scheduleSheetAlarm) {
+    return WakeAlarmModule.scheduleSheetAlarm(parsed.hour, parsed.minute, everyDay !== false);
+  }
+  return WakeAlarmModule.scheduleDailyAlarm(parsed.hour, parsed.minute);
+}
+
 export async function cancelWakeAlarm() {
   if (!available) return false;
   return WakeAlarmModule.cancelAlarm();
